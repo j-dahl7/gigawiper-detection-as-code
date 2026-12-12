@@ -147,12 +147,14 @@ function Assert-EndpointInventory {
     foreach ($id in ($expected + $diskId)) {
         if (-not $seen.ContainsKey($id)) { throw 'Incomplete endpoint resource inventory.' }
     }
+    $seen.Keys | Sort-Object
 }
 
 $group = Get-ExactResourceGroup
+$inventory = @()
 if ($group) {
     Assert-OwnedResourceGroup -Group $group
-    Assert-EndpointInventory
+    $inventory = @(Assert-EndpointInventory)
 }
 
 if ($WhatIfPreference) {
@@ -163,6 +165,8 @@ if ($WhatIfPreference) {
     [pscustomobject]@{
         Operation = 'cleanup-preview'
         ResourceGroupExists = $null -ne $group
+        ResourceIds = $inventory
+        ResourceCount = $inventory.Count
         ManifestChanged = $false
     }
     return
@@ -182,7 +186,10 @@ if ($group) {
         throw 'Endpoint resource group disappeared after confirmation. The manifest was retained for a fresh convergence check.'
     }
     Assert-OwnedResourceGroup -Group $group
-    Assert-EndpointInventory
+    $confirmedInventory = @(Assert-EndpointInventory)
+    if (($confirmedInventory -join '|') -cne ($inventory -join '|')) {
+        throw 'Endpoint inventory changed after confirmation. Refusing group deletion.'
+    }
     if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf) -or
         (Get-Content -LiteralPath $ManifestPath -Raw) -cne $manifestRaw) {
         throw 'Endpoint manifest changed after confirmation. Refusing group deletion.'
