@@ -36,12 +36,12 @@ let DeviceFileEvents = datatable(Timestamp:datetime, DeviceId:string, ReportId:l
     // Five events span a clock-aligned bin boundary but still occur within four
     // seconds. A fixed bin(Timestamp, 5m) implementation fails this positive.
     datetime(2026-07-11T12:04:58Z), "candy-positive", 3001, "nls-positive", "FileRenamed", "decoy-01.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
-    datetime(2026-07-11T12:04:59Z), "candy-positive", 3002, "nls-positive", "FileRenamed", "decoy-02.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
+    datetime(2026-07-11T12:04:58Z), "candy-positive", 3002, "nls-positive", "FileRenamed", "decoy-02.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
     datetime(2026-07-11T12:05:00Z), "candy-positive", 3003, "nls-positive", "FileRenamed", "decoy-03.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
     datetime(2026-07-11T12:05:01Z), "candy-positive", 3004, "nls-positive", "FileRenamed", "decoy-04.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
     datetime(2026-07-11T12:05:02Z), "candy-positive", 3005, "nls-positive", "FileRenamed", "decoy-05.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
     datetime(2026-07-11T12:10:00Z), "candy-negative", 3101, "nls-negative", "FileRenamed", "decoy-01.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
-    datetime(2026-07-11T12:10:01Z), "candy-negative", 3102, "nls-negative", "FileRenamed", "decoy-02.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
+    datetime(2026-07-11T12:10:00Z), "candy-negative", 3102, "nls-negative", "FileRenamed", "decoy-02.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
     datetime(2026-07-11T12:10:02Z), "candy-negative", 3103, "nls-negative", "FileRenamed", "decoy-03.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", "",
     datetime(2026-07-11T12:10:03Z), "candy-negative", 3104, "nls-negative", "FileRenamed", "decoy-04.candy", @"C:\NLS-Decoys", "powershell.exe", "fixture.ps1", ""
 ];
@@ -93,7 +93,9 @@ let CandyEvents = DeviceFileEvents
 let LookupWindow = 5m;
 let LookupBin = LookupWindow / 2.0;
 let CandyMatches = CandyEvents
-| project DeviceId, WindowStart=Timestamp, TimeKey=bin(Timestamp, LookupBin)
+| project DeviceId, WindowStart=Timestamp
+| distinct DeviceId, WindowStart
+| extend TimeKey=bin(WindowStart, LookupBin)
 | join kind=inner (
     CandyEvents
     | project Timestamp, DeviceId, ReportId, DeviceName, FileName, FolderPath, InitiatingProcessFileName, InitiatingProcessCommandLine, SHA256,
@@ -111,7 +113,10 @@ let PersistenceActual = PersistenceMatches | summarize Actual=count() by DeviceI
 let RecoveryActual = RecoveryMatches | summarize Actual=count() by DeviceId;
 let LogClearActual = LogClearMatches | summarize Actual=count() by DeviceId;
 let MinioActual = MinioMatches | summarize Actual=count() by DeviceId;
-let CandyActual = CandyMatches | summarize Actual=count() by DeviceId;
+// Both signs have tied starts. Require one alert and exactly five contributing events.
+let CandyActual = CandyMatches
+| summarize Alerts=count(), Renames=max(CandyFileCount) by DeviceId
+| project DeviceId, Actual=iff(Alerts == 1 and Renames == 5, tolong(1), tolong(-1));
 let Expectations = datatable(Test:string, DeviceId:string, Detection:string, Expected:long)
 [
     "PersistencePositive", "persistence-positive", "Persistence", 1,

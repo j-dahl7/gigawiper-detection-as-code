@@ -489,7 +489,12 @@ $imageVersion = '<reviewed-exact-version>'
   -VmName nls-gw-win-lab `
   -ImageVersion $imageVersion `
   -WhatIf
+```
 
+Review the preview and reserve this resource group exclusively for the disposable
+endpoint. After confirming the subscription and image, run creation separately.
+
+```powershell
 ./scripts/New-LabEndpoint.ps1 `
   -ResourceGroup nls-gigawiper-dac-lab-rg `
   -VmName nls-gw-win-lab `
@@ -611,7 +616,12 @@ Microsoft-generated alert.
    ./scripts/Remove-LabEndpoint.ps1 `
      -ConfirmResourceGroup nls-gigawiper-dac-lab-rg `
      -WhatIf
+   ```
 
+   Confirm the VM, disk and network inventory and keep the group exclusive
+   throughout cleanup. The group deletion also removes any data it contains.
+
+   ```powershell
    ./scripts/Remove-LabEndpoint.ps1 `
      -ConfirmResourceGroup nls-gigawiper-dac-lab-rg
    ```
