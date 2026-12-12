@@ -14,7 +14,9 @@ let CandyEvents = DeviceFileEvents
 let LookupWindow = 5m;
 let LookupBin = LookupWindow / 2.0;
 CandyEvents
-| project DeviceId, WindowStart=Timestamp, TimeKey=bin(Timestamp, LookupBin)
+| project DeviceId, WindowStart=Timestamp
+| distinct DeviceId, WindowStart
+| extend TimeKey=bin(WindowStart, LookupBin)
 | join kind=inner (
     CandyEvents
     | project Timestamp, DeviceId, ReportId, DeviceName, FileName, FolderPath, InitiatingProcessFileName, InitiatingProcessCommandLine, SHA256,

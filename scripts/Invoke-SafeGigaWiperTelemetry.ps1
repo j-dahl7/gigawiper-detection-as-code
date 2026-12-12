@@ -366,7 +366,7 @@ function Remove-LabArtifacts {
     if ($sourceExists) {
         $currentSourceExists = [System.Diagnostics.EventLog]::SourceExists($eventSource)
         $currentLogExists = [System.Diagnostics.EventLog]::Exists($eventLogName)
-        $currentEventSources = if ($currentLogExists) { @(Get-CustomEventLogSources) } else { @() }
+        $currentEventSources = @(if ($currentLogExists) { Get-CustomEventLogSources })
         if (-not $currentSourceExists -or -not $currentLogExists -or
             [System.Diagnostics.EventLog]::LogNameFromSourceName($eventSource, '.') -cne $eventLogName -or
             $currentEventSources.Count -ne 1 -or $currentEventSources[0] -cne $eventSource) {

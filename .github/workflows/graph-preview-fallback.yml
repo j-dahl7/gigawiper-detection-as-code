@@ -49,7 +49,7 @@ jobs:
     if: >-
       ${{ github.ref == 'refs/heads/main' &&
           ((inputs.operation == 'Inspect' && inputs.confirmation == 'INSPECT_PREVIEW_FALLBACK') ||
-           (inputs.operation == 'Apply' && inputs.confirmation == 'DEPLOY_PREVIEW_FALLBACK')) }}
+           (inputs.operation == 'Apply' && github.run_attempt == 1 && inputs.confirmation == 'DEPLOY_PREVIEW_FALLBACK')) }}
     runs-on: windows-latest
     environment: custom-detection-fallback
     steps:
@@ -73,12 +73,22 @@ jobs:
       - name: Inspect or apply custom detections
         shell: pwsh
         env:
+          READ_TOKEN: ${{ github.token }}
           RUN_MODE: ${{ inputs.operation }}
           DEPLOY_SCOPE: ${{ inputs.scope }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:RUN_MODE -eq 'Apply') {
+            $headers = @{ Authorization = "Bearer $env:READ_TOKEN" }
+            $main = Invoke-RestMethod -Headers $headers -MaximumRedirection 0 -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/git/ref/heads/main"
+            $head = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or
+                $main.object.sha -cne $env:GITHUB_SHA -or $head -cne $env:GITHUB_SHA) {
+              throw 'Apply requires a new approved dispatch at the current main revision.'
+            }
+          }
           $token = az account get-access-token --resource-type ms-graph --query accessToken -o tsv 2>$null
-          if (-not $token) {
+          if ($LASTEXITCODE -ne 0 -or -not $token) {
             throw 'Microsoft Graph token acquisition returned no token.'
           }
           Write-Output "::add-mask::$token"

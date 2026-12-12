@@ -31,7 +31,7 @@ catch {
 
 $required = @(
     'schema_version', 'status', 'owner_marker', 'deployment_id',
-    'tenant_id', 'subscription_id', 'resource_group_name', 'resource_group_id'
+    'tenant_id', 'subscription_id', 'resource_group_name', 'resource_group_id', 'vm_name'
 )
 foreach ($field in $required) {
     if ($manifest.PSObject.Properties.Name -notcontains $field -or
@@ -105,9 +105,54 @@ if ((Normalize-ResourceId ([string]$manifest.resource_group_id)) -ne
     throw 'Endpoint cleanup manifest resource-group ID is inconsistent with its subscription and name.'
 }
 
+function Assert-EndpointInventory {
+    $vm = [string]$manifest.vm_name
+    if ($vm -notmatch '^[A-Za-z0-9-]{1,15}\z') { throw 'Invalid endpoint VM name.' }
+    $base = "$expectedResourceGroupId/providers"
+    $vmId = "$base/Microsoft.Compute/virtualMachines/$vm"
+    $items = @(Get-AzResource -ResourceGroupName $ConfirmResourceGroup -ErrorAction Stop)
+    if ($manifest.status -eq 'planned') {
+        if ($items.Count) { throw 'A partially provisioned endpoint requires manual inventory review.' }
+        return
+    }
+    if ($manifest.virtual_machine_id -ne $vmId) { throw 'Unexpected VM ID in the endpoint manifest.' }
+    $live = Get-AzResource -ResourceId $vmId -ExpandProperties -ErrorAction Stop
+    $diskId = [string]$live.Properties.storageProfile.osDisk.managedDisk.id
+    $diskBase = "$base/Microsoft.Compute/disks/"
+    if ($live.ResourceId -ne $vmId -or $diskId -notmatch ('^' + [regex]::Escape($diskBase) + '[A-Za-z0-9._-]+\z')) {
+        throw 'Cannot confirm the endpoint VM and its OS disk.'
+    }
+    $expected = @(
+        "$base/Microsoft.Network/networkSecurityGroups/nls-gw-lab-nsg",
+        "$base/Microsoft.Network/virtualNetworks/nls-gw-lab-vnet",
+        "$base/Microsoft.Network/publicIPAddresses/nls-gw-lab-pip",
+        "$base/Microsoft.Network/networkInterfaces/nls-gw-lab-nic",
+        $vmId
+    )
+    $seen = @{}
+    foreach ($item in $items) {
+        $id = [string]$item.ResourceId
+        if ($seen.ContainsKey($id)) { throw 'Duplicate resource in endpoint inventory.' }
+        $seen[$id] = $true
+        if ($id -in $expected) {
+            if ($item.Tags[$OwnerTag] -cne $OwnerMarker -or $item.Tags[$DeploymentTag] -cne $manifest.deployment_id) {
+                throw 'Endpoint resource is missing the expected ownership tags.'
+            }
+        } elseif ($id -eq $diskId) {
+            if ($item.ManagedBy -ne $vmId) { throw 'OS disk ownership could not be confirmed.' }
+        } elseif ($id -ne "$vmId/extensions/MDE.Windows") {
+            throw 'Unexpected resource in endpoint group. Refusing deletion.'
+        }
+    }
+    foreach ($id in ($expected + $diskId)) {
+        if (-not $seen.ContainsKey($id)) { throw 'Incomplete endpoint resource inventory.' }
+    }
+}
+
 $group = Get-ExactResourceGroup
 if ($group) {
     Assert-OwnedResourceGroup -Group $group
+    Assert-EndpointInventory
 }
 
 if ($WhatIfPreference) {
@@ -137,6 +182,11 @@ if ($group) {
         throw 'Endpoint resource group disappeared after confirmation. The manifest was retained for a fresh convergence check.'
     }
     Assert-OwnedResourceGroup -Group $group
+    Assert-EndpointInventory
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf) -or
+        (Get-Content -LiteralPath $ManifestPath -Raw) -cne $manifestRaw) {
+        throw 'Endpoint manifest changed after confirmation. Refusing group deletion.'
+    }
     Remove-AzResourceGroup -Name $ConfirmResourceGroup -Force -ErrorAction Stop | Out-Null
 
     if ($null -ne (Get-ExactResourceGroup)) {
