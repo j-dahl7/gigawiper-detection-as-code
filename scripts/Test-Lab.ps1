@@ -244,7 +244,8 @@ $endpointContracts = [ordered]@{
         $endpointCreateScript -match '\$outputEndpointName -cne \$VmName' -and
         $endpointCreateScript -match '\$outputImageVersion -cne \$ImageVersion' -and
         $endpointCreateScript -match 'Normalize-ResourceId \$virtualMachineId' -and
-        $endpointCreateScript -match '\$deployment\.Outputs\.inboundSecurityRules\.Value -ne 0' -and
+        $endpointCreateScript -match 'Assert-ZeroInboundRules -Value \$deployment\.Outputs\.inboundSecurityRules\.Value' -and
+        $endpointCreateScript.IndexOf('$imageVersionParts =') -lt $plannedManifestOffset -and
         $endpointCreateScript.IndexOf('Write-EndpointManifest -Status deployed', [StringComparison]::Ordinal) -gt
             $endpointCreateScript.IndexOf('$expectedVirtualMachineId =', [StringComparison]::Ordinal)
     'reuse requires an exact-owned empty planned resource group' =
@@ -1065,7 +1066,8 @@ $fallbackContracts = [ordered]@{
     'inspection timestamps are UTC ISO 8601' = $graphFallback -match 'ConvertTo-UtcIsoTimestamp' -and
         $graphFallback -match "ToUniversalTime\(\)\.ToString\(" -and
         $graphFallback -match "'o'"
-    'transport failures retry before throwing' = $graphFallback -match 'catch\s*\{\s*if\s*\(\$attempt -lt 4\)' -and
+    'only reads may retry after transport errors' = $graphFallback -match '\$maxAttempts = if \(\$Method -eq ''GET''\) \{ 4 \} else \{ 1 \}' -and
+        $graphFallback -match 'catch\s*\{\s*if\s*\(\$attempt -lt \$maxAttempts\)' -and
         $graphFallback -match 'Start-Sleep -Seconds' -and
         $graphFallback -match 'continue'
 }

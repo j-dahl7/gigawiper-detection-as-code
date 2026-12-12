@@ -119,9 +119,7 @@ function Invoke-DetectionGraphRequest {
         [AllowNull()]
         [string]$Body,
 
-        [int[]]$AllowedStatus = @(200),
-
-        [switch]$SanitizedErrors
+        [int[]]$AllowedStatus = @(200)
     )
 
     $headers = @{
@@ -133,6 +131,8 @@ function Invoke-DetectionGraphRequest {
         Uri = $Uri
         Headers = $headers
         SkipHttpErrorCheck = $true
+        MaximumRedirection = 0
+        TimeoutSec = 30
     }
     if ($Body) {
         $invokeParameters.ContentType = 'application/json'
@@ -140,22 +140,21 @@ function Invoke-DetectionGraphRequest {
     }
 
     $response = $null
-    for ($attempt = 1; $attempt -le 4; $attempt++) {
+    # A write may already have committed when the transport fails.
+    $maxAttempts = if ($Method -eq 'GET') { 4 } else { 1 }
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         try {
             $response = Invoke-WebRequest @invokeParameters
         }
         catch {
-            if ($attempt -lt 4) {
+            if ($attempt -lt $maxAttempts) {
                 Start-Sleep -Seconds ([math]::Min([math]::Pow(2, $attempt), 60))
                 continue
             }
-            if ($SanitizedErrors) {
-                throw 'Microsoft Graph request failed before a response was returned after 4 attempts.'
-            }
-            throw
+            throw "Microsoft Graph $Method outcome unconfirmed. Reconcile the exact rule before retrying."
         }
         $status = [int]$response.StatusCode
-        if (($status -eq 429 -or $status -ge 500) -and $attempt -lt 4) {
+        if (($status -eq 429 -or $status -ge 500) -and $attempt -lt $maxAttempts) {
             $retryAfter = 0
             if ($response.Headers.'Retry-After') {
                 [void][int]::TryParse([string]$response.Headers.'Retry-After', [ref]$retryAfter)
@@ -169,30 +168,27 @@ function Invoke-DetectionGraphRequest {
         break
     }
 
+    if ($status -notin $AllowedStatus) {
+        throw "Microsoft Graph $Method failed with HTTP $status. Reconcile the exact rule before retrying."
+    }
     $parsedBody = $null
     if ($response.Content) {
         try {
             $parsedBody = $response.Content | ConvertFrom-Json -Depth 100
         }
         catch {
-            $parsedBody = $response.Content
+            if ($status -notin @(400, 404, 409)) {
+                throw 'Malformed Microsoft Graph response. Reconcile the exact rule before retrying.'
+            }
         }
     }
 
-    if ($status -notin $AllowedStatus) {
-        $code = if ($parsedBody.error.code) { $parsedBody.error.code } else { 'UnknownGraphError' }
-        if ($SanitizedErrors) {
-            throw "Microsoft Graph $Method failed with HTTP $status ($code)."
-        }
-        $message = if ($parsedBody.error.message) { $parsedBody.error.message } else { 'No error message returned.' }
-        $requestId = if ($parsedBody.error.innerError.'request-id') { $parsedBody.error.innerError.'request-id' } else { 'not-returned' }
-        throw "Microsoft Graph $Method $Uri failed with HTTP $status ($code): $message Request ID: $requestId"
-    }
-
+    $correlation = [guid]::Empty
+    $hasId = [guid]::TryParseExact([string]$response.Headers.'request-id', 'D', [ref]$correlation)
     [pscustomobject]@{
         StatusCode = $status
         Body = $parsedBody
-        RequestId = [string]$response.Headers.'request-id'
+        RequestId = if ($hasId) { $correlation.ToString('D') } else { 'not-returned' }
     }
 }
 
@@ -363,22 +359,24 @@ function New-DetectionInspection {
 
     $schedule = Get-OptionalObjectProperty -InputObject $Rule -Name 'schedule'
     $lastRunDetails = Get-OptionalObjectProperty -InputObject $Rule -Name 'lastRunDetails'
-    $failureReason = ([string](
-            Get-OptionalObjectProperty -InputObject $lastRunDetails -Name 'failureReason'
-        ) -replace '[\r\n]+', ' ').Trim()
+    $status = [string](Get-OptionalObjectProperty -InputObject $Rule -Name 'status')
+    $frequency = [string](Get-OptionalObjectProperty -InputObject $schedule -Name 'frequency')
+    $lastStatus = [string](Get-OptionalObjectProperty -InputObject $lastRunDetails -Name 'status')
+    $hasError = Get-OptionalObjectProperty -InputObject $lastRunDetails -Name 'errorCode'
+    $hasFailure = Get-OptionalObjectProperty -InputObject $lastRunDetails -Name 'failureReason'
     [pscustomobject][ordered]@{
         Id = [string](Get-OptionalObjectProperty -InputObject $Rule -Name 'id')
-        Status = [string](Get-OptionalObjectProperty -InputObject $Rule -Name 'status')
-        Frequency = [string](Get-OptionalObjectProperty -InputObject $schedule -Name 'frequency')
+        Status = if ($status -in @('enabled','disabled','')) { $status } else { 'unknown' }
+        Frequency = if ($frequency -cmatch '^PT[0-9]{1,3}[HM]\z') { $frequency } else { 'unknown' }
         NextRunDateTime = ConvertTo-UtcIsoTimestamp -Value (
             Get-OptionalObjectProperty -InputObject $schedule -Name 'nextRunDateTime'
         )
-        LastRunStatus = [string](Get-OptionalObjectProperty -InputObject $lastRunDetails -Name 'status')
+        LastRunStatus = if ($lastStatus -in @('success','succeeded','failed','running','')) { $lastStatus } else { 'unknown' }
         LastRunDateTime = ConvertTo-UtcIsoTimestamp -Value (
             Get-OptionalObjectProperty -InputObject $lastRunDetails -Name 'lastRunDateTime'
         )
-        LastRunErrorCode = [string](Get-OptionalObjectProperty -InputObject $lastRunDetails -Name 'errorCode')
-        LastRunFailureReason = $failureReason
+        LastRunErrorCode = if ($hasError) { 'reported' } else { '' }
+        LastRunFailureReason = if ($hasFailure) { 'reported' } else { '' }
         ResponseActionCount = Get-DetectionResponseActionCount -DetectionAction (
             Get-OptionalObjectProperty -InputObject $Rule -Name 'detectionAction'
         ) -RequireComplete
@@ -505,8 +503,7 @@ if ($Mode -eq 'Inspect') {
             $response = Invoke-DetectionGraphRequest `
                 -Method GET `
                 -Uri $ruleUri `
-                -AllowedStatus @(200, 400, 404) `
-                -SanitizedErrors
+                -AllowedStatus @(200, 400, 404)
             if ($response.StatusCode -eq 400) {
                 # lastRunDetails is deprecated and scheduled for removal. Keep
                 # its current evidence fields when available, but retry using
@@ -516,8 +513,7 @@ if ($Mode -eq 'Inspect') {
                 $response = Invoke-DetectionGraphRequest `
                     -Method GET `
                     -Uri $ruleUri `
-                    -AllowedStatus @(200, 404) `
-                    -SanitizedErrors
+                    -AllowedStatus @(200, 404)
             }
             if ($response.StatusCode -eq 404) {
                 throw "Exact custom-detection rule '$ruleId' was not found."
@@ -685,7 +681,7 @@ try {
         $outcome.Operation = $operation
         $outcome.VerifiedStatus = $verified.Body.status
         $outcome.ResponseActions = Get-DetectionResponseActionCount -DetectionAction $verified.Body.detectionAction -RequireComplete
-        $outcome.LastModified = $verified.Body.lastModifiedDateTime
+        $outcome.LastModified = ConvertTo-UtcIsoTimestamp -Value $verified.Body.lastModifiedDateTime
     }
 }
 catch {
