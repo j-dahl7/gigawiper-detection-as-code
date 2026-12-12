@@ -1,0 +1,12 @@
+// Offline binding only. After inserting hunt 3, the expected report IDs are 1, 2 and 3.
+let DeviceFileEvents = datatable(ReportId:long, ActionType:string, FolderPath:string, FileName:string, PreviousFolderPath:string, PreviousFileName:string)
+[
+  1, "FileModified", @"C:\Windows\System32\winevt\Logs", "Security.evtx", "", "",
+  2, "FileModified", @"C:\Windows\System32\winevt\Logs\Security.evtx", "Security.evtx", "", "",
+  3, "FileRenamed", @"C:\Lab", "example.evtx", @"C:\Windows\System32\winevt\Logs", "Security.evtx",
+  4, "FileModified", @"C:\Lab", "Security.evtx", "", "",
+  5, "FileModified", @"C:\Windows\System32\winevt\Logs", "Example.evtx", "", ""
+]
+| extend Timestamp=datetime(2026-01-01), DeviceId="fixture", DeviceName="fixture",
+         InitiatingProcessFileName="", InitiatingProcessCommandLine="", InitiatingProcessSHA256="";
+// INSERT FILE HUNT

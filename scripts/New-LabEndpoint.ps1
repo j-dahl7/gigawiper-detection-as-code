@@ -21,6 +21,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Parse all segments before any manifest, cloud or credential operations.
+$imageVersionParts = $ImageVersion.Split('.')
+$imageVersionMajor = [long]::Parse($imageVersionParts[0], [Globalization.CultureInfo]::InvariantCulture)
+$imageVersionMinor = [long]::Parse($imageVersionParts[1], [Globalization.CultureInfo]::InvariantCulture)
+$imageVersionBuild = [long]::Parse($imageVersionParts[2], [Globalization.CultureInfo]::InvariantCulture)
+
+function Assert-ZeroInboundRules {
+    param([AllowNull()][object]$Value)
+    if (($Value -isnot [int] -and $Value -isnot [long]) -or $Value -ne 0) {
+        throw 'Missing or unexpected inbound rule count. Retain the planned manifest for manual review.'
+    }
+}
 $OwnerMarker = 'nine-lives-gigawiper:endpoint:v1'
 $OwnerTag = 'nlzt-owner'
 $DeploymentTag = 'nlzt-deployment'
@@ -356,10 +368,6 @@ Assert-OwnedResourceGroup -Group $group -DeploymentId $deploymentId
 Assert-EndpointResourceGroupEmpty
 
 $deploymentName = "nls-gw-safe-$($deploymentId.Replace('-', '').Substring(0, 12))"
-$imageVersionParts = $ImageVersion.Split('.')
-$imageVersionMajor = [long]::Parse($imageVersionParts[0], [Globalization.CultureInfo]::InvariantCulture)
-$imageVersionMinor = [long]::Parse($imageVersionParts[1], [Globalization.CultureInfo]::InvariantCulture)
-$imageVersionBuild = [long]::Parse($imageVersionParts[2], [Globalization.CultureInfo]::InvariantCulture)
 $deployment = New-AzResourceGroupDeployment `
     -Name $deploymentName `
     -ResourceGroupName $ResourceGroup `
@@ -382,14 +390,14 @@ $outputResourceGroupId = [string]$deployment.Outputs.resourceGroupId.Value
 $outputDeploymentId = [string]$deployment.Outputs.deploymentId.Value
 $outputEndpointName = [string]$deployment.Outputs.endpointName.Value
 $outputImageVersion = [string]$deployment.Outputs.imageVersion.Value
+Assert-ZeroInboundRules -Value $deployment.Outputs.inboundSecurityRules.Value
 $virtualMachineId = [string]$deployment.Outputs.virtualMachineId.Value
 $expectedVirtualMachineId = "$expectedResourceGroupId/providers/Microsoft.Compute/virtualMachines/$VmName"
 if ((Normalize-ResourceId $outputResourceGroupId) -ne (Normalize-ResourceId $expectedResourceGroupId) -or
     $outputDeploymentId -cne $deploymentId -or
     $outputEndpointName -cne $VmName -or
     $outputImageVersion -cne $ImageVersion -or
-    (Normalize-ResourceId $virtualMachineId) -ne (Normalize-ResourceId $expectedVirtualMachineId) -or
-    [int]$deployment.Outputs.inboundSecurityRules.Value -ne 0) {
+    (Normalize-ResourceId $virtualMachineId) -ne (Normalize-ResourceId $expectedVirtualMachineId)) {
     throw 'Endpoint deployment returned an unexpected ownership identity. The planned manifest was retained.'
 }
 $group = Get-AzResourceGroup -Name $ResourceGroup -ErrorAction Stop

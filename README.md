@@ -328,6 +328,12 @@ changes custom-detection objects in the tenant named by your environment and
 therefore remains restricted to `main`, the protected environment, and the
 exact `DEPLOY_PREVIEW_FALLBACK` confirmation.
 
+Only Graph reads retry automatically. If a write fails or its response is
+lost, stop and review the exact rule ID, ownership marker, content and
+response actions before any new attempt. The earlier request may have
+succeeded. Public diagnostics use bounded status values and indicate
+whether a scheduler error was reported. Review the details privately.
+
 `Inspect` requests the ownership description but does not print it; an exact ID
 without the repository marker is rejected rather than reported as this lab's
 rule.

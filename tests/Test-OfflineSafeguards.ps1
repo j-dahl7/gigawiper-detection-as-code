@@ -73,7 +73,10 @@ function Assert-Rejected {
         }
         $inventory
     }
-    Assert-EndpointInventory
+    $preview = @(Assert-EndpointInventory)
+    if ($preview.Count -ne 6 -or $diskId -notin $preview -or $vmId -notin $preview) {
+        throw 'Preview must include the exact VM and disk in all six resource IDs.'
+    }
     $inventory += @{ResourceId="$base/Other/foreign"}
     Assert-Rejected { Assert-EndpointInventory }
     $inventory = $inventory[0..4]
@@ -94,12 +97,77 @@ function Assert-Rejected {
     $expected = @{description='fixture'; id='demo'}
     Assert-ExistingDetectionIsOwnedAndAlertOnly 'demo' $live $expected
     Assert-Rejected { Assert-ExistingDetectionIsOwnedAndAlertOnly 'wrong' $live $expected }
+    $live.description = 'other-owner'
+    Assert-Rejected { Assert-ExistingDetectionIsOwnedAndAlertOnly 'demo' $live $expected }
+    $live.description = 'fixture'
     foreach ($invalid in @($null, 7, @{}, @{alertTemplate=$template},
             @{alertTemplate=$template;responseActions='invalid'},
             @{alertTemplate=$template;automatedActions='invalid'},
             @{alertTemplate=$template;automatedActions=@{isolateDevice=@(@{})}})) {
         $live.detectionAction = $invalid
         Assert-Rejected { Assert-ExistingDetectionIsOwnedAndAlertOnly 'demo' $live $expected }
+    }
+}
+& {
+    . ([scriptblock]::Create((Get-FixtureFunction 'New-LabEndpoint' 'Assert-ZeroInboundRules')))
+    Assert-ZeroInboundRules 0
+    Assert-ZeroInboundRules ([long]0)
+    foreach ($value in @($null, '', '0', $false, -1, 1)) {
+        Assert-Rejected { Assert-ZeroInboundRules -Value $value }
+    }
+    $source = Get-Content -LiteralPath (Join-Path $root 'scripts/New-LabEndpoint.ps1') -Raw
+    $start = $source.IndexOf('$imageVersionParts =')
+    $end = $source.IndexOf('function Assert-ZeroInboundRules')
+    if ($start -lt 0 -or $start -ge $end -or $end -gt $source.IndexOf('Import-Module')) {
+        throw 'Image parsing must precede cloud and local changes.'
+    }
+    $parseVersion = [scriptblock]::Create($source.Substring($start, $end - $start))
+    $ImageVersion = '1.2.3'
+    & $parseVersion
+    $ImageVersion = '1.2.9223372036854775808'
+    Assert-Rejected { & $parseVersion }
+}
+
+& {
+    $source = Get-FixtureFunction 'Deploy-CustomDetectionsGraph' 'Invoke-DetectionGraphRequest'
+    . ([scriptblock]::Create($source.Replace('$env:GRAPH_ACCESS_TOKEN', '$null')))
+    function Start-Sleep { param($Seconds) }
+    function Invoke-WebRequest {
+        param($Method, $Uri, $Headers, $SkipHttpErrorCheck, $MaximumRedirection, $TimeoutSec)
+        $state.calls++
+        if ($Method -ne 'GET') { $state.committed++ }
+        if ($state.mode -eq 'lost' -or ($Method -eq 'GET' -and $state.calls -lt 3)) {
+            throw 'PRIVATE-TRANSPORT'
+        }
+        if ($state.mode -eq 'ok') {
+            return @{StatusCode=200;Content='{}';Headers=@{'request-id'='PRIVATE-HEADER'}}
+        }
+        return @{StatusCode=503;Content='{"error":{"message":"PRIVATE-PROVIDER"}}';Headers=@{}}
+    }
+    $uri = 'https://fixture.invalid/rule'
+    foreach ($method in 'POST','PATCH') {
+        foreach ($mode in 'lost','error') {
+            $state = @{calls=0;committed=0;mode=$mode}
+            $failure = ''
+            try { Invoke-DetectionGraphRequest -Method $method -Uri $uri } catch { $failure = $_.Exception.Message }
+            if ($state.committed -ne 1 -or $state.calls -ne 1 -or $failure -notmatch 'Reconcile' -or $failure -match 'PRIVATE') {
+                throw 'A write was retried, accepted despite uncertainty or emitted unsafe diagnostics.'
+            }
+        }
+    }
+    $state = @{calls=0;committed=0;mode='ok'}
+    $answer = Invoke-DetectionGraphRequest -Method GET -Uri $uri
+    if ($state.calls -ne 3 -or $answer.RequestId -ne 'not-returned') { throw 'Read retry or header check failed.' }
+    foreach ($name in 'Get-DetectionResponseActionCount','Get-OptionalObjectProperty','ConvertTo-UtcIsoTimestamp','New-DetectionInspection') {
+        . ([scriptblock]::Create((Get-FixtureFunction 'Deploy-CustomDetectionsGraph' $name)))
+    }
+    $result = New-DetectionInspection @{
+        id='demo';status='PRIVATE';schedule=@{frequency='PRIVATE'}
+        lastRunDetails=@{status='PRIVATE';errorCode='PRIVATE';failureReason='PRIVATE'}
+        detectionAction=@{alertTemplate=@{title='demo'};responseActions=@()}
+    }
+    if (($result | ConvertTo-Json) -match 'PRIVATE' -or $result.LastRunFailureReason -ne 'reported') {
+        throw 'Scheduler diagnostics were not bounded.'
     }
 }
 Write-Host 'Offline source, inventory and rule-state safeguards passed.'
