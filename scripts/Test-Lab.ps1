@@ -5,6 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+& (Join-Path $root 'tests/Test-OfflineSafeguards.ps1')
 $detectionPath = Join-Path $root 'detections'
 $infraFile = Join-Path $root 'infra\lab-endpoint.bicep'
 $detectionOwnershipMarker = 'nlzt-owner:gigawiper-detection-as-code:v1'
@@ -604,6 +605,8 @@ foreach ($expectation in @(
 }
 $candyQuery = [string]$queriesById['nls-gw-005-candy-rename-burst']
 $candyWindowContracts = [ordered]@{
+    'unique starts and tied-event count' = $candyQuery -match 'distinct DeviceId, WindowStart' -and
+        $syntheticContent -match 'Renames == 5'
     'five-minute lookup window' = $candyQuery -match '(?m)^let\s+LookupWindow\s*=\s*5m;\s*$'
     'half-window lookup bins' = $candyQuery -match '(?m)^let\s+LookupBin\s*=\s*LookupWindow\s*/\s*2\.0;\s*$'
     'range-based time-key expansion' = $candyQuery -match 'TimeKey\s*=\s*range\(bin\(Timestamp\s*-\s*LookupWindow,\s*LookupBin\),\s*bin\(Timestamp,\s*LookupBin\),\s*LookupBin\)'
@@ -886,7 +889,7 @@ $inspectBlock = if ($inspectStart -ge 0 -and $inspectEnd -gt $inspectStart) {
 } else {
     ''
 }
-$applyStart = $graphFallback.IndexOf('$results = foreach ($rule in $compiledRules)', [StringComparison]::Ordinal)
+$applyStart = $graphFallback.IndexOf('$targets = @{}', [StringComparison]::Ordinal)
 $applyEnd = if ($applyStart -ge 0) {
     $graphFallback.IndexOf('$results | Format-Table', $applyStart, [StringComparison]::Ordinal)
 } else {
@@ -916,7 +919,7 @@ $latestGuardStart = $graphFallback.IndexOf(
     [StringComparison]::Ordinal
 )
 $latestGuardEnd = if ($latestGuardStart -ge 0) {
-    $graphFallback.IndexOf('$results = foreach ($rule in $compiledRules)', $latestGuardStart, [StringComparison]::Ordinal)
+    $graphFallback.IndexOf('$targets = @{}', $latestGuardStart, [StringComparison]::Ordinal)
 } else {
     -1
 }
@@ -953,6 +956,11 @@ $desiredPreflightOffset = $graphFallback.IndexOf(
 )
 $planOffset = $graphFallback.IndexOf("if (`$Mode -eq 'Plan')", [StringComparison]::Ordinal)
 $fallbackContracts = [ordered]@{
+    'new dispatch with fresh revision' = $fallbackWorkflow -match 'github.run_attempt == 1' -and
+        $fallbackWorkflow -match 'main.object.sha -cne' -and $fallbackWorkflow -match 'head -cne'
+    'preflight before first mutation' = $applyBlock.IndexOf('$current = Invoke-DetectionGraphRequest') -ge 0 -and
+        $applyBlock.IndexOf('$current = Invoke-DetectionGraphRequest') -lt $existingGetOffset -and
+        $applyBlock -match 'preflight-failed' -and $applyBlock -match 'apply-unconfirmed'
     'manual-only workflow' = $fallbackWorkflow -match '(?m)^\s*workflow_dispatch:' -and $fallbackWorkflow -notmatch '(?m)^\s*(push|pull_request):'
     'all token-bearing modes require the main branch' =
         $fallbackWorkflow -match "(?s)github\.ref == 'refs/heads/main'\s*&&\s*\(\(inputs\.operation == 'Inspect'.*inputs\.operation == 'Apply'" -and

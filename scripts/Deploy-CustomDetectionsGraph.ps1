@@ -199,27 +199,39 @@ function Invoke-DetectionGraphRequest {
 function Get-DetectionResponseActionCount {
     param(
         [AllowNull()]
-        [object]$DetectionAction
+        [object]$DetectionAction,
+        [switch]$RequireComplete
     )
 
-    if ($null -eq $DetectionAction) {
-        return 0
+    if ($null -eq $DetectionAction -or
+        ($DetectionAction -isnot [System.Collections.IDictionary] -and $DetectionAction -isnot [pscustomobject])) {
+        throw 'Missing or malformed detectionAction. Refusing to assume alert-only state.'
     }
-
-    $responseActions = if ($DetectionAction -is [System.Collections.IDictionary]) {
-        if ($DetectionAction.Contains('responseActions')) { $DetectionAction['responseActions'] } else { $null }
+    $template = $DetectionAction.alertTemplate
+    if ($null -eq $template -or ($template -isnot [System.Collections.IDictionary] -and $template -isnot [pscustomobject])) {
+        throw 'Missing or malformed alert template.'
     }
-    else {
-        $DetectionAction.responseActions
+    $names = if ($DetectionAction -is [System.Collections.IDictionary]) {
+        @($DetectionAction.Keys)
+    } else {
+        @($DetectionAction.PSObject.Properties.Name)
     }
-    $count = if ($null -eq $responseActions) { 0 } else { @($responseActions).Count }
-
-    $automatedActions = if ($DetectionAction -is [System.Collections.IDictionary]) {
-        if ($DetectionAction.Contains('automatedActions')) { $DetectionAction['automatedActions'] } else { $null }
+    foreach ($name in $names) {
+        if ($name -notin 'alertTemplate','automatedActions','responseActions','@odata.type') {
+            throw 'Unknown property in detectionAction.'
+        }
     }
-    else {
-        $DetectionAction.automatedActions
+    $responseActions = $DetectionAction.responseActions
+    $automatedActions = $DetectionAction.automatedActions
+    if ($null -ne $responseActions -and $responseActions -isnot [array]) {
+        throw 'Invalid responseActions collection.'
     }
+    if ($RequireComplete -and (
+        [string]::IsNullOrWhiteSpace($template.title) -or
+        ($null -eq $automatedActions -and $null -eq $responseActions))) {
+        throw 'The live detection action state is incomplete.'
+    }
+    $count = if ($null -eq $responseActions) { 0 } else { $responseActions.Count }
     if ($null -ne $automatedActions) {
         $actionProperties = if ($automatedActions -is [System.Collections.IDictionary]) {
             @($automatedActions.Keys | ForEach-Object {
@@ -233,6 +245,9 @@ function Get-DetectionResponseActionCount {
             throw 'Microsoft Graph returned an unsupported automatedActions shape.'
         }
         foreach ($property in $actionProperties) {
+            if ($property.Name -like '@*' -and $property.Name -cne '@odata.type') {
+                throw 'Unknown automated action metadata.'
+            }
             if ($property.Name -notlike '@*' -and $null -ne $property.Value) {
                 $count += @($property.Value).Count
             }
@@ -265,6 +280,7 @@ function Assert-DetectionHasOwnershipMarker {
         [object]$Rule
     )
 
+    if ($Rule.id -isnot [string] -or $Rule.id -cne $RuleId) { throw 'Missing or mismatched live rule ID.' }
     if ([string]$Rule.description -cne $ownershipMarker) {
         throw "Exact-ID collision for '$RuleId': the existing rule does not carry this lab's ownership marker."
     }
@@ -286,7 +302,7 @@ function Assert-ExistingDetectionIsOwnedAndAlertOnly {
         throw "Desired rule '$RuleId' is missing the exact ownership marker. Refusing any tenant mutation."
     }
     Assert-DetectionHasOwnershipMarker -RuleId $RuleId -Rule $Rule
-    $responseActionCount = Get-DetectionResponseActionCount -DetectionAction $Rule.detectionAction
+    $responseActionCount = Get-DetectionResponseActionCount -DetectionAction $Rule.detectionAction -RequireComplete
     if ($responseActionCount -gt 0) {
         throw "Existing rule '$RuleId' has $responseActionCount response action(s). Refusing to modify an armed rule."
     }
@@ -365,7 +381,7 @@ function New-DetectionInspection {
         LastRunFailureReason = $failureReason
         ResponseActionCount = Get-DetectionResponseActionCount -DetectionAction (
             Get-OptionalObjectProperty -InputObject $Rule -Name 'detectionAction'
-        )
+        ) -RequireComplete
     }
 }
 
@@ -449,7 +465,7 @@ function Assert-DetectionMatches {
     if (($expectedHostColumns -join '|') -cne ($actualHostColumns -join '|')) {
         throw "Verification mismatch for rule '$($Expected.id)' host entity mapping."
     }
-    $responseActionCount = Get-DetectionResponseActionCount -DetectionAction $Actual.detectionAction
+    $responseActionCount = Get-DetectionResponseActionCount -DetectionAction $Actual.detectionAction -RequireComplete
     if ($responseActionCount -gt 0) {
         throw "Rule '$($Expected.id)' has $responseActionCount response action(s) after deployment; the lab requires alert-only rules."
     }
@@ -529,7 +545,7 @@ if ($Mode -eq 'Inspect') {
 }
 
 $compiledRules = @($files | ForEach-Object { ConvertFrom-DetectionBicep -File $_ })
-if (($compiledRules.id | Sort-Object -Unique).Count -ne $compiledRules.Count) {
+if (@($compiledRules.id | Sort-Object -Unique).Count -ne $compiledRules.Count) {
     throw 'Compiled custom detection IDs are not unique.'
 }
 
@@ -578,28 +594,74 @@ if ([string]::IsNullOrWhiteSpace($env:GRAPH_ACCESS_TOKEN)) {
     throw 'Set GRAPH_ACCESS_TOKEN to an app-only token containing CustomDetection.ReadWrite.All.'
 }
 
-$results = foreach ($rule in $compiledRules) {
-    $ruleUri = '{0}/{1}' -f $graphWriteBaseUri, [uri]::EscapeDataString([string]$rule.id)
-    $existing = Invoke-DetectionGraphRequest -Method GET -Uri $ruleUri -AllowedStatus @(200, 404)
-    if ($existing.StatusCode -eq 200) {
-        Assert-ExistingDetectionIsOwnedAndAlertOnly `
-            -RuleId $rule.id `
-            -Rule $existing.Body `
-            -Expected $rule
+# Preflight every target before the first mutation. Repeat the checks at write time.
+$targets = @{}
+$outcomes = [ordered]@{}
+foreach ($rule in $compiledRules) {
+    $targets[$rule.id] = '{0}/{1}' -f $graphWriteBaseUri, [uri]::EscapeDataString([string]$rule.id)
+    $outcomes[$rule.id] = [pscustomobject]@{
+        RuleId = $rule.id
+        Operation = 'not-started'
+        HttpStatus = $null
+        VerifiedStatus = $null
+        ResponseActions = $null
+        LastModified = $null
+        RequestId = $null
     }
-
-    if ($existing.StatusCode -eq 404) {
-        $createJson = $rule | ConvertTo-Json -Depth 100 -Compress
-        $write = Invoke-DetectionGraphRequest -Method POST -Uri $graphWriteBaseUri -Body $createJson -AllowedStatus @(201, 409)
-        if ($write.StatusCode -eq 409) {
-            $raceCheck = Invoke-DetectionGraphRequest -Method GET -Uri $ruleUri -AllowedStatus @(200, 404)
-            if ($raceCheck.StatusCode -ne 200) {
-                throw "Rule '$($rule.id)' conflicted by name, title, or ID, but its stable ID is still absent. Refusing to adopt another rule."
-            }
+}
+try {
+    foreach ($rule in $compiledRules) {
+        $outcome = $outcomes[$rule.id]
+        $outcome.Operation = 'checking'
+        $current = Invoke-DetectionGraphRequest -Method GET -Uri $targets[$rule.id] -AllowedStatus @(200, 404)
+        if ($current.StatusCode -eq 200) {
+            Assert-ExistingDetectionIsOwnedAndAlertOnly -RuleId $rule.id -Rule $current.Body -Expected $rule
+        }
+        $outcome.Operation = 'checked-no-write'
+    }
+    foreach ($rule in $compiledRules) {
+        $outcome = $outcomes[$rule.id]
+        $outcome.Operation = 'applying'
+        $ruleUri = $targets[$rule.id]
+        $existing = Invoke-DetectionGraphRequest -Method GET -Uri $ruleUri -AllowedStatus @(200, 404)
+        if ($existing.StatusCode -eq 200) {
             Assert-ExistingDetectionIsOwnedAndAlertOnly `
                 -RuleId $rule.id `
-                -Rule $raceCheck.Body `
+                -Rule $existing.Body `
                 -Expected $rule
+        }
+
+        if ($existing.StatusCode -eq 404) {
+            $createJson = $rule | ConvertTo-Json -Depth 100 -Compress
+            $write = Invoke-DetectionGraphRequest -Method POST -Uri $graphWriteBaseUri -Body $createJson -AllowedStatus @(201, 409)
+            if ($write.StatusCode -eq 409) {
+                $raceCheck = Invoke-DetectionGraphRequest -Method GET -Uri $ruleUri -AllowedStatus @(200, 404)
+                if ($raceCheck.StatusCode -ne 200) {
+                    throw "Rule '$($rule.id)' conflicted by name, title, or ID, but its stable ID is still absent. Refusing to adopt another rule."
+                }
+                Assert-ExistingDetectionIsOwnedAndAlertOnly `
+                    -RuleId $rule.id `
+                    -Rule $raceCheck.Body `
+                    -Expected $rule
+                $updateBody = [ordered]@{}
+                foreach ($key in @('displayName', 'description', 'status', 'queryCondition', 'schedule', 'detectionAction')) {
+                    if ($rule.Contains($key)) {
+                        $updateBody[$key] = $rule[$key]
+                    }
+                }
+                $updateJson = $updateBody | ConvertTo-Json -Depth 100 -Compress
+                $null = Get-LatestOwnedAlertOnlyDetection `
+                    -RuleId $rule.id `
+                    -RuleUri $ruleUri `
+                    -Expected $rule
+                $write = Invoke-DetectionGraphRequest -Method PATCH -Uri $ruleUri -Body $updateJson -AllowedStatus @(200)
+                $operation = 'updated-after-conflict'
+            }
+            else {
+                $operation = 'created'
+            }
+        }
+        else {
             $updateBody = [ordered]@{}
             foreach ($key in @('displayName', 'description', 'status', 'queryCondition', 'schedule', 'detectionAction')) {
                 if ($rule.Contains($key)) {
@@ -612,53 +674,38 @@ $results = foreach ($rule in $compiledRules) {
                 -RuleUri $ruleUri `
                 -Expected $rule
             $write = Invoke-DetectionGraphRequest -Method PATCH -Uri $ruleUri -Body $updateJson -AllowedStatus @(200)
-            $operation = 'updated-after-conflict'
+            $operation = 'updated'
         }
-        else {
-            $operation = 'created'
-        }
-    }
-    else {
-        $updateBody = [ordered]@{}
-        foreach ($key in @('displayName', 'description', 'status', 'queryCondition', 'schedule', 'detectionAction')) {
-            if ($rule.Contains($key)) {
-                $updateBody[$key] = $rule[$key]
-            }
-        }
-        $updateJson = $updateBody | ConvertTo-Json -Depth 100 -Compress
-        $null = Get-LatestOwnedAlertOnlyDetection `
-            -RuleId $rule.id `
-            -RuleUri $ruleUri `
-            -Expected $rule
-        $write = Invoke-DetectionGraphRequest -Method PATCH -Uri $ruleUri -Body $updateJson -AllowedStatus @(200)
-        $operation = 'updated'
-    }
 
-    $verified = Invoke-DetectionGraphRequest -Method GET -Uri $ruleUri -AllowedStatus @(200)
-    Assert-DetectionMatches -Expected $rule -Actual $verified.Body
+        $outcome.HttpStatus = $write.StatusCode
+        $outcome.RequestId = if ($write.RequestId) { $write.RequestId } else { 'not-returned' }
+        $verified = Invoke-DetectionGraphRequest -Method GET -Uri $ruleUri -AllowedStatus @(200)
+        Assert-DetectionMatches -Expected $rule -Actual $verified.Body
 
-    [pscustomobject]@{
-        RuleId = $rule.id
-        Operation = $operation
-        HttpStatus = $write.StatusCode
-        VerifiedStatus = $verified.Body.status
-        ResponseActions = Get-DetectionResponseActionCount -DetectionAction $verified.Body.detectionAction
-        LastModified = $verified.Body.lastModifiedDateTime
-        RequestId = if ($write.RequestId) { $write.RequestId } else { 'not-returned' }
+        $outcome.Operation = $operation
+        $outcome.VerifiedStatus = $verified.Body.status
+        $outcome.ResponseActions = Get-DetectionResponseActionCount -DetectionAction $verified.Body.detectionAction -RequireComplete
+        $outcome.LastModified = $verified.Body.lastModifiedDateTime
     }
 }
-
-$results | Format-Table -AutoSize
-if ($env:GITHUB_STEP_SUMMARY) {
-    @(
-        '### Custom-detection preview fallback',
-        '',
-        '| Rule ID | Operation | HTTP | Final status | Response actions | Last modified | Request ID |',
-        '|---|---|---:|---|---:|---|---|'
-    ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-    foreach ($result in $results) {
-        "| ``$($result.RuleId)`` | $($result.Operation) | $($result.HttpStatus) | $($result.VerifiedStatus) | $($result.ResponseActions) | $($result.LastModified) | ``$($result.RequestId)`` |" |
-            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+catch {
+    $outcome.Operation = if ($outcome.Operation -eq 'checking') { 'preflight-failed' } else { 'apply-unconfirmed' }
+    throw
+}
+finally {
+    $results = @($outcomes.Values)
+    $results | Format-Table -AutoSize | Out-Host
+    if ($env:GITHUB_STEP_SUMMARY) {
+        @(
+            '### Custom-detection preview fallback',
+            '',
+            '| Rule ID | Operation | HTTP | Final status | Response actions | Last modified | Request ID |',
+            '|---|---|---:|---|---:|---|---|'
+        ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+        foreach ($result in $results) {
+            "| ``$($result.RuleId)`` | $($result.Operation) | $($result.HttpStatus) | $($result.VerifiedStatus) | $($result.ResponseActions) | $($result.LastModified) | ``$($result.RequestId)`` |" |
+                Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+        }
     }
 }
 Write-Host "Applied and verified $($results.Count) custom detection rule(s) through Microsoft Graph v1.0."
