@@ -82,15 +82,20 @@ reviewed and hardened before use.
 1. Confirm that no native Sentinel Repository writer is active or queued and
    that the Graph path is the intended owner for the six stable IDs.
 2. Run **Deploy custom detections - preview fallback** from `main`.
-3. Select `Canary` and type `DEPLOY_PREVIEW_FALLBACK`.
+3. Change the default operation from `Inspect` to `Apply`, select `Canary` and type `DEPLOY_PREVIEW_FALLBACK`.
 4. Confirm `nls-gw-000-canary` is read back as `disabled` with zero response
    actions. The first `Apply` after the November 13, 2026 move to v1.0 is the
    first time this writer's requests reach that endpoint, so do not skip the
    canary.
-5. Run the workflow again with `All`.
+5. Start a fresh approved dispatch on current `main` with `Apply` and `All`. Re-running an old job cannot apply changes.
 6. Retain the step-summary table as evidence.
 7. Disable this fallback before authorizing a fresh native workflow, and keep it
    disabled after native Repository synchronization succeeds.
+
+The script checks every selected ID before writing and checks again during
+the update. An incomplete action model blocks writes even if the owner marker
+matches. Read the per-rule summary after any failure. A failed verification
+can follow a successful write, and the set of changes is not atomic.
 
 The script performs exact-ID GET/POST/PATCH operations only. It never deletes
 or prunes rules. Before any write, every compiled desired rule must carry the
