@@ -969,6 +969,8 @@ $fallbackContracts = [ordered]@{
     'protected environment' = $fallbackWorkflow -match '(?m)^\s*environment:\s*custom-detection-fallback\s*$'
     'OIDC without subscription RBAC' = $fallbackWorkflow -match '(?m)^\s*allow-no-subscriptions:\s*true\s*$' -and $fallbackWorkflow -notmatch '(?m)^\s*subscription-id:'
     'pinned actions' = $fallbackWorkflow -match 'actions/checkout@[0-9a-f]{40}' -and $fallbackWorkflow -match 'azure/login@[0-9a-f]{40}'
+    'sign-in keeps the OIDC token off the command line (azure/login 3.1.1 or later)' =
+        ([regex]::Match($fallbackWorkflow, 'azure/login@[0-9a-f]{40} # v(\d+\.\d+\.\d+)').Groups[1].Value -as [version]) -ge [version]'3.1.1'
     'exact-ID upsert' = $graphFallback -match 'detectionRules' -and $graphFallback -match 'EscapeDataString' -and $graphFallback -match "ValidateSet\('GET', 'POST', 'PATCH'\)"
     'apply targets only the generally available v1.0 endpoint' =
         $graphFallback -match ('(?m)^{0}\s*$' -f [regex]::Escape(
